@@ -11,8 +11,8 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="System.Management" Version="*" />
-    <PackageReference Include="System.Diagnostics.PerformanceCounter" Version="*" />
+    <PackageReference Include="System.Management" Version="10.0.14" />
+    <PackageReference Include="System.Diagnostics.PerformanceCounter" Version="10.0.14" />
   </ItemGroup>
 
 </Project>
