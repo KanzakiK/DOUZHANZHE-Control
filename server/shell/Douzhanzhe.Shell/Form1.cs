@@ -1,6 +1,7 @@
 ﻿using Microsoft.Web.WebView2.WinForms;
 using Microsoft.Web.WebView2.Core;
 using System.Diagnostics;
+using System.Runtime;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
@@ -11,19 +12,46 @@ namespace Douzhanzhe.Shell;
 
 public partial class Form1 : Form
 {
-    private WebView2 _webView;
+    private WebView2? _webView;
+    private Label? _webViewErrorLabel;
     private NotifyIcon _trayIcon;
     private ContextMenuStrip _trayMenu;
     private bool _closeToTray = true;
     private bool _isStartupMinimized = false;
+    private bool _isWindowHidden = false;
+    private bool _isExiting = false;
+    private bool _loadCompleted = false;
+    private bool _restoreMaximizedOnShow = false;
+
+    // ---- WebView2 生命周期管理（关闭窗口时释放进程，恢复窗口时重建） ----
+    private static readonly string _userDataDir = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "Douzhanzhe Console", "WebView2");
+    private int _webViewGeneration = 0;
+    private uint _webViewBrowserPid = 0;
+    private CoreWebView2Environment? _webViewEnv;
+    private TaskCompletionSource<bool>? _webViewBrowserExitedTcs;
+    private Task<bool>? _webViewInitTask;
+    private Task? _webViewTeardownTask;
+    private Task<bool>? _initialApiReadyTask;
 
     // ---- 全局热键（数据驱动架构） ----
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool ChangeWindowMessageFilterEx(IntPtr hWnd, uint msg, uint action, IntPtr pChangeFilterStruct);
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    private static readonly HttpClient _healthHttp = new() { Timeout = TimeSpan.FromSeconds(3) };
+
+    private const uint MSGFLT_ALLOW = 1;
 
     private const uint WM_HOTKEY = 0x0312;
     private const uint MOD_ALT = 0x0001;
@@ -133,9 +161,25 @@ public partial class Form1 : Form
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);
+        if (Program.WM_SHOW_MAIN_WINDOW != 0)
+            ChangeWindowMessageFilterEx(Handle, Program.WM_SHOW_MAIN_WINDOW, MSGFLT_ALLOW, IntPtr.Zero);
         ApplyDwmAttributes();
         StartConfigWatcher();
         StartNotifyWatcher();
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        // 兜底：若窗口被外部 Win32 ShowWindow 唤醒，也确保挂载 WebView2
+        if (Visible && _loadCompleted && !_isExiting)
+        {
+            _isStartupMinimized = false;
+            _isWindowHidden = false;
+            ShowInTaskbar = true;
+            if (_webView == null && (_webViewInitTask == null || _webViewInitTask.IsCompleted))
+                _ = EnsureWebViewMountedAsync(navigateAfterInit: true);
+        }
     }
 
     public Form1()
@@ -156,6 +200,7 @@ public partial class Form1 : Form
         Icon = LoadAppIcon();
 
         // 最小化启动：在 RestoreWindowState 之前设置，防止恢复最大化状态覆盖
+        _isWindowHidden = _isStartupMinimized;
         if (_isStartupMinimized)
         {
             WindowState = FormWindowState.Minimized;
@@ -183,27 +228,7 @@ public partial class Form1 : Form
         };
         _trayIcon.DoubleClick += (s, e) => ShowWindow();
 
-        // WebView2 — 先不设 Source，等 API 就绪后再导航
-        _webView = new WebView2
-        {
-            Dock = DockStyle.Fill,
-            BackColor = Color.FromArgb(13, 17, 23)
-        };
-        _webView.CoreWebView2InitializationCompleted += (s, e) =>
-        {
-            if (_webView.CoreWebView2 != null)
-            {
-                _webView.CoreWebView2.Settings.AreDevToolsEnabled = false;
-
-                // WebView2 渲染进程崩溃时自动重新加载
-                _webView.CoreWebView2.ProcessFailed += (sender, args) =>
-                {
-                    try { _webView.Reload(); } catch { }
-                };
-            }
-        };
-        Controls.Add(_webView);
-
+        // WebView2 按需创建：正常启动在 Form1_Load 中初始化，关闭到托盘后销毁以释放内存
         Load += Form1_Load;
     }
 
@@ -214,6 +239,7 @@ public partial class Form1 : Form
         // 最小化启动：立即隐藏窗口（构造函数已预设状态）
         if (_isStartupMinimized)
         {
+            _isWindowHidden = true;
             WindowState = FormWindowState.Minimized;
             Hide();
         }
@@ -224,13 +250,8 @@ public partial class Form1 : Form
         // 启动后端 API（如果尚未运行）—— 非阻塞，立即返回
         StartApiIfNotRunning();
 
-        // 用户数据目录放在 %LOCALAPPDATA% 下，避免 Program Files 写入权限问题
-        var userDataDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "Douzhanzhe Console", "WebView2");
-
         // 仅在版本变化时清理 WebView2 磁盘缓存（防前端更新后缓存旧版本），平时启动跳过
-        EnsureWebView2CachePurged(userDataDir);
+        EnsureWebView2CachePurged(_userDataDir);
 
         // 清理上次异常退出遗留的 WebView2 渲染进程。
         // 必须放到后台：WMI 的 Win32_Process 枚举很慢（实测可达 ~12s，且会与后端的
@@ -244,40 +265,35 @@ public partial class Form1 : Form
                 ShellLog($"已清理遗留 WebView2 进程 {orphanCount} 个");
         });
 
-        // —— 并行：WebView2 初始化 与 后端就绪探测 ——
-        // 后端启动与 WebView2 冷启动重叠，避免串行堆叠挤爆 30s 就绪窗口
-        var webViewTask = InitWebView2Async(userDataDir);
-        var apiReadyTask = WaitForApiReadyAsync(30);
-        await Task.WhenAll(webViewTask, apiReadyTask);
+        // ---- 全局热键初始化（无论窗口是否显示、后端是否就绪都尽早注册）----
+        RegisterHotkeysFromConfig();
+        StartHotkeyWatcher();
 
-        bool webViewOk = webViewTask.Result;
+        // 后端就绪探测（共享 Task，按需挂载 WebView2 时直接复用）
+        var apiReadyTask = WaitForApiReadyAsync(30);
+        _initialApiReadyTask = apiReadyTask;
+
+        bool webViewOk = false;
+        if (_isStartupMinimized)
+        {
+            // 最小化启动到托盘时不拉起 WebView2 进程，待用户打开主窗口时再按需创建以节省内存
+            ShellLog("最小化启动：延迟创建 WebView2，仅在后台守护后端与热键");
+            await apiReadyTask;
+        }
+        else
+        {
+            // —— 并行：WebView2 初始化 与 后端就绪探测 ——
+            // 后端启动与 WebView2 冷启动重叠，避免串行堆叠挤爆 30s 就绪窗口
+            var webViewTask = EnsureWebViewMountedAsync(navigateAfterInit: false);
+            await Task.WhenAll(webViewTask, apiReadyTask);
+            webViewOk = webViewTask.Result;
+        }
+
         bool apiReady = apiReadyTask.Result;
+        _initialApiFailed = !apiReady;
 
         // 启动耗时分解：定位黑屏到底卡在 WebView2 还是后端
-        ShellLog($"启动耗时：Form1_Load 合计 {loadSw.ElapsedMilliseconds}ms | webViewOk={webViewOk} | apiReady={apiReady}");
-
-        if (!webViewOk)
-        {
-            // WebView2 引擎不可用：显示说明标签（保持原有行为），不进入后续流程
-            _webView.Dispose();
-            var lbl = new Label
-            {
-                Dock = DockStyle.Fill,
-                BackColor = Color.FromArgb(13, 17, 23),
-                ForeColor = Color.FromArgb(201, 209, 217),
-                Font = new Font("Microsoft YaHei UI", 14f),
-                Padding = new Padding(40),
-                AutoSize = false,
-                Text = "界面引擎初始化失败\n\n" +
-                       "请确认已安装 Microsoft Edge WebView2 Runtime：\n" +
-                       "https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/\n\n" +
-                       "可尝试删除缓存目录后重试：\n" +
-                       $"{userDataDir}"
-            };
-            Controls.Add(lbl);
-            if (_isStartupMinimized) { WindowState = FormWindowState.Minimized; Hide(); }
-            return;
-        }
+        ShellLog($"启动耗时：Form1_Load 合计 {loadSw.ElapsedMilliseconds}ms | minimized={_isStartupMinimized} | webViewOk={webViewOk} | apiReady={apiReady}");
 
         // 启动后端健康守护：每 8 秒检查一次，连续 2 次失败则重启后端。
         // 关键：无论初始是否就绪都启动，保证后端自愈（含从诊断页恢复）。
@@ -285,50 +301,435 @@ public partial class Form1 : Form
         _healthTimer.Tick += HealthTimer_Tick;
         _healthTimer.Start();
 
-        if (apiReady)
+        if (!_isWindowHidden && !_isExiting && webViewOk && _webView is { IsDisposed: false, CoreWebView2: not null })
         {
-            _webView.Source = new Uri(AppUri);
-        }
-        else
-        {
-            // 后端未在 30s 内就绪：显示诊断页（含日志），但实例不冻结——
-            // HealthTimer 会在后端恢复时导航到真实应用（见 _initialApiFailed）
-            _initialApiFailed = true;
-            ShellLog("后端未在 30s 内就绪，显示诊断页；健康守护将持续尝试恢复");
-            _webView.NavigateToString(BuildApiErrorHtml());
+            if (apiReady)
+            {
+                _webView.Source = new Uri(AppUri);
+            }
+            else
+            {
+                // 后端未在 30s 内就绪：显示诊断页（含日志），但实例不冻结——
+                // HealthTimer 会在后端恢复时导航到真实应用（见 _initialApiFailed）
+                ShellLog("后端未在 30s 内就绪，显示诊断页；健康守护将持续尝试恢复");
+                _webView.NavigateToString(BuildApiErrorHtml());
+            }
         }
 
         // 异步初始化（WebView2、API 轮询）期间 WinForms 可能隐式重新显示了窗口
         // 在所有初始化完成后再次确保窗口隐藏到托盘
-        if (_isStartupMinimized)
+        if (_isStartupMinimized && _isWindowHidden)
         {
             WindowState = FormWindowState.Minimized;
             Hide();
+            TrimShellMemory("最小化启动完成");
         }
 
-        // ---- 全局热键初始化（无论后端是否就绪都注册，避免失败路径漏注册）----
-        RegisterHotkeysFromConfig();
-        StartHotkeyWatcher();
+        _loadCompleted = true;
     }
 
-    /// <summary>初始化 WebView2 环境（带 15s×2 超时保护），成功返回 true。</summary>
-    private async Task<bool> InitWebView2Async(string userDataDir)
+    /// <summary>
+    /// 按需创建并挂载 WebView2（若已有正在进行的初始化或实例则复用）。
+    /// </summary>
+    private Task<bool> EnsureWebViewMountedAsync(bool navigateAfterInit = true)
+    {
+        if (_isExiting || _isWindowHidden || IsDisposed)
+            return Task.FromResult(false);
+
+        if (_webView is { IsDisposed: false, CoreWebView2: not null })
+        {
+            if (navigateAfterInit && (_webView.Source == null || string.Equals(_webView.Source.AbsoluteUri, "about:blank", StringComparison.OrdinalIgnoreCase)))
+                _ = NavigateWebViewAccordingToApiAsync(_webView, _webViewGeneration);
+            return Task.FromResult(true);
+        }
+
+        if (_webViewInitTask != null && !_webViewInitTask.IsCompleted)
+            return _webViewInitTask;
+
+        var task = MountWebViewCoreAsync(navigateAfterInit);
+        _webViewInitTask = task;
+        return task;
+    }
+
+    private async Task<bool> MountWebViewCoreAsync(bool navigateAfterInit)
+    {
+        int gen = ++_webViewGeneration;
+
+        // 若上一次关闭正在等待旧 WebView2 浏览器进程退出，先等它退出完成再新建，
+        // 避免相同 userDataDir 冲突触发 ERROR_INVALID_STATE (0x8007139F)。
+        var pendingTeardown = _webViewTeardownTask;
+        if (pendingTeardown != null && !pendingTeardown.IsCompleted)
+        {
+            ShellLog("等待上一次 WebView2 进程退出后再重新创建...");
+            try { await pendingTeardown; } catch { }
+        }
+
+        if (gen != _webViewGeneration || _isWindowHidden || _isExiting || IsDisposed)
+            return false;
+
+        RemoveWebViewErrorLabel();
+
+        if (_webView != null)
+        {
+            DisposeWebViewControlOnly(_webView);
+            _webView = null;
+        }
+
+        var webView = new WebView2
+        {
+            Dock = DockStyle.Fill,
+            BackColor = BackColor,
+            DefaultBackgroundColor = BackColor
+        };
+
+        void OnProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs args)
+        {
+            if (webView.IsDisposed || _isWindowHidden || _isExiting) return;
+            ShellLog($"WebView2 进程异常 ({args.ProcessFailedKind})，尝试恢复");
+            if (args.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
+            {
+                BeginInvoke(() =>
+                {
+                    if (_isWindowHidden || _isExiting || IsDisposed) return;
+                    ReleaseWebView2("浏览器进程异常退出重建", killIfStuck: false);
+                    _ = EnsureWebViewMountedAsync(navigateAfterInit: true);
+                });
+            }
+            else
+            {
+                try { webView.Reload(); } catch { }
+            }
+        }
+
+        webView.CoreWebView2InitializationCompleted += (s, e) =>
+        {
+            if (!e.IsSuccess || webView.IsDisposed || webView.CoreWebView2 == null)
+                return;
+
+            webView.CoreWebView2.Settings.AreDevToolsEnabled = false;
+            webView.CoreWebView2.ProcessFailed += OnProcessFailed;
+        };
+
+        _webView = webView;
+        Controls.Add(webView);
+
+        var (ok, env, browserPid, exitTcs) = await InitWebView2Async(webView, _userDataDir);
+
+        // 异步初始化期间若窗口已关闭或被新代次取代，立即销毁刚建好的 WebView2，不残留进程
+        if (gen != _webViewGeneration || _isWindowHidden || _isExiting || IsDisposed)
+        {
+            ShellLog($"WebView2 初始化完成时窗口已隐藏或代次过期 (gen={gen}, cur={_webViewGeneration})，立即释放");
+            if (ReferenceEquals(_webView, webView))
+                _webView = null;
+            DisposeWebViewControlOnly(webView);
+            if (browserPid != 0)
+                _webViewTeardownTask = WaitForWebViewBrowserExitAsync(browserPid, exitTcs, env, "初始化竞态释放", killIfStuck: true);
+            return false;
+        }
+
+        if (!ok)
+        {
+            if (ReferenceEquals(_webView, webView))
+                _webView = null;
+            DisposeWebViewControlOnly(webView);
+            ShowWebViewErrorLabel();
+            return false;
+        }
+
+        _webViewBrowserPid = browserPid;
+        _webViewBrowserExitedTcs = exitTcs;
+        _webViewEnv = env;
+
+        if (navigateAfterInit)
+            await NavigateWebViewAccordingToApiAsync(webView, gen);
+
+        return true;
+    }
+
+    private async Task NavigateWebViewAccordingToApiAsync(WebView2 webView, int gen)
+    {
+        bool apiReady;
+        var initialTask = _initialApiReadyTask;
+        if (initialTask != null && !initialTask.IsCompleted)
+        {
+            apiReady = await initialTask;
+        }
+        else if (_backendWasDown || _initialApiFailed)
+        {
+            apiReady = await ProbeApiAliveAsync();
+            if (apiReady)
+            {
+                _backendWasDown = false;
+                _initialApiFailed = false;
+            }
+        }
+        else
+        {
+            apiReady = true;
+        }
+
+        if (gen != _webViewGeneration || _isWindowHidden || _isExiting || webView.IsDisposed || webView.CoreWebView2 == null)
+            return;
+
+        if (apiReady)
+        {
+            webView.Source = new Uri(AppUri);
+        }
+        else
+        {
+            ShellLog("窗口打开时后端尚未就绪，显示诊断页；健康守护将持续尝试恢复");
+            webView.NavigateToString(BuildApiErrorHtml());
+        }
+    }
+
+    private async Task<bool> ProbeApiAliveAsync()
+    {
+        try
+        {
+            var resp = await _healthHttp.GetAsync("http://127.0.0.1:3100/api/health");
+            return resp.IsSuccessStatusCode;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void ShowWebViewErrorLabel()
+    {
+        RemoveWebViewErrorLabel();
+        _webViewErrorLabel = new Label
+        {
+            Dock = DockStyle.Fill,
+            BackColor = Color.FromArgb(13, 17, 23),
+            ForeColor = Color.FromArgb(201, 209, 217),
+            Font = new Font("Microsoft YaHei UI", 14f),
+            Padding = new Padding(40),
+            AutoSize = false,
+            Text = "界面引擎初始化失败\n\n" +
+                   "请确认已安装 Microsoft Edge WebView2 Runtime：\n" +
+                   "https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/\n\n" +
+                   "可尝试删除缓存目录后重试：\n" +
+                   $"{_userDataDir}"
+        };
+        Controls.Add(_webViewErrorLabel);
+    }
+
+    private void RemoveWebViewErrorLabel()
+    {
+        var lbl = _webViewErrorLabel;
+        _webViewErrorLabel = null;
+        if (lbl == null) return;
+        try
+        {
+            if (Controls.Contains(lbl))
+                Controls.Remove(lbl);
+            if (!lbl.IsDisposed)
+                lbl.Dispose();
+        }
+        catch { }
+    }
+
+    /// <summary>
+    /// 销毁当前 WebView2 控件并等待其 msedgewebview2.exe 进程退出以释放内存。
+    /// </summary>
+    private void ReleaseWebView2(string reason, bool killIfStuck = true)
+    {
+        _webViewGeneration++;
+        _webViewInitTask = null;
+
+        var webView = _webView;
+        _webView = null;
+
+        var env = _webViewEnv;
+        _webViewEnv = null;
+
+        uint browserPid = _webViewBrowserPid;
+        _webViewBrowserPid = 0;
+
+        var exitTcs = _webViewBrowserExitedTcs;
+        _webViewBrowserExitedTcs = null;
+
+        if (webView == null)
+            return;
+
+        if (browserPid == 0)
+        {
+            try { browserPid = webView.CoreWebView2?.BrowserProcessId ?? 0; } catch { }
+        }
+
+        DisposeWebViewControlOnly(webView);
+        ShellLog($"已销毁 WebView2 控件（原因：{reason}，BrowserPID={browserPid}）");
+
+        if (browserPid != 0)
+            _webViewTeardownTask = WaitForWebViewBrowserExitAsync(browserPid, exitTcs, env, reason, killIfStuck);
+    }
+
+    private void DisposeWebViewControlOnly(WebView2 webView)
+    {
+        try
+        {
+            if (Controls.Contains(webView))
+                Controls.Remove(webView);
+        }
+        catch { }
+
+        try
+        {
+            if (!webView.IsDisposed)
+                webView.Dispose();
+        }
+        catch { }
+    }
+
+    private async Task WaitForWebViewBrowserExitAsync(
+        uint browserPid,
+        TaskCompletionSource<bool>? exitTcs,
+        CoreWebView2Environment? env,
+        string reason,
+        bool killIfStuck)
+    {
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            bool exited = IsWebViewProcessExited((int)browserPid);
+            if (!exited)
+            {
+                Task waitTask = exitTcs != null
+                    ? exitTcs.Task
+                    : WaitWebViewProcessExitAsync((int)browserPid, 5000);
+                var timeoutTask = Task.Delay(5000);
+                var finished = await Task.WhenAny(waitTask, timeoutTask).ConfigureAwait(false);
+                exited = finished == waitTask || IsWebViewProcessExited((int)browserPid);
+            }
+
+            if (exited)
+            {
+                ShellLog($"WebView2 进程已完全退出（原因：{reason}，BrowserPID={browserPid}，耗时 {sw.ElapsedMilliseconds}ms）");
+            }
+            else if (killIfStuck)
+            {
+                ShellLog($"WebView2 进程在 5s 内未自行退出（BrowserPID={browserPid}），结束进程树以释放内存");
+                TryKillWebViewProcessTree((int)browserPid);
+                await WaitWebViewProcessExitAsync((int)browserPid, 2000).ConfigureAwait(false);
+                ShellLog($"WebView2 进程树已回收（BrowserPID={browserPid}，总耗时 {sw.ElapsedMilliseconds}ms）");
+            }
+        }
+        catch (Exception ex)
+        {
+            ShellLog($"等待 WebView2 进程退出异常 (BrowserPID={browserPid}): {ex.Message}");
+        }
+        finally
+        {
+            // 释放对 CoreWebView2Environment 的引用
+            _ = env;
+            if (_isWindowHidden && !_isExiting)
+                TrimShellMemory(reason);
+        }
+    }
+
+    private void TrimShellMemory(string reason)
+    {
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                if (!_isWindowHidden || _isExiting) return;
+                GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                GC.WaitForPendingFinalizers();
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                SetProcessWorkingSetSize(GetCurrentProcess(), new IntPtr(-1), new IntPtr(-1));
+
+                using var proc = Process.GetCurrentProcess();
+                proc.Refresh();
+                var wsMb = Math.Round(proc.WorkingSet64 / 1048576.0, 1);
+                var privMb = Math.Round(proc.PrivateMemorySize64 / 1048576.0, 1);
+                ShellLog($"已回收 Shell 内存（原因：{reason}，WorkingSet={wsMb}MB，Private={privMb}MB）");
+            }
+            catch { }
+        });
+    }
+
+    private static bool IsWebViewProcessExited(int pid)
+    {
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            if (p.HasExited) return true;
+            return !string.Equals(p.ProcessName, "msedgewebview2", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (ArgumentException)
+        {
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static async Task WaitWebViewProcessExitAsync(int pid, int timeoutMs)
+    {
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            if (p.HasExited) return;
+            if (!string.Equals(p.ProcessName, "msedgewebview2", StringComparison.OrdinalIgnoreCase)) return;
+            using var cts = new CancellationTokenSource(timeoutMs);
+            await p.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+        }
+        catch (ArgumentException) { }
+        catch (OperationCanceledException) { }
+        catch { }
+    }
+
+    private static void TryKillWebViewProcessTree(int pid)
+    {
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            if (!p.HasExited && string.Equals(p.ProcessName, "msedgewebview2", StringComparison.OrdinalIgnoreCase))
+                p.Kill(entireProcessTree: true);
+        }
+        catch { }
+    }
+
+    /// <summary>初始化 WebView2 环境（带 15s×2 超时保护）。</summary>
+    private async Task<(bool Ok, CoreWebView2Environment? Env, uint BrowserPid, TaskCompletionSource<bool>? ExitTcs)> InitWebView2Async(
+        WebView2 webView, string userDataDir)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
         string webViewError = "";
+        CoreWebView2Environment? env = null;
+        TaskCompletionSource<bool>? exitTcs = null;
+
         try
         {
             var envTask = CoreWebView2Environment.CreateAsync(null, userDataDir);
             // 15 秒超时，防止初始化卡死
             if (await System.Threading.Tasks.Task.WhenAny(envTask, System.Threading.Tasks.Task.Delay(15000)) == envTask)
             {
-                var env = await envTask;
-                var initTask = _webView.EnsureCoreWebView2Async(env);
+                env = await envTask;
+                exitTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                EventHandler<CoreWebView2BrowserProcessExitedEventArgs>? onExited = null;
+                onExited = (s, args) =>
+                {
+                    try { env.BrowserProcessExited -= onExited; } catch { }
+                    exitTcs.TrySetResult(true);
+                };
+                env.BrowserProcessExited += onExited;
+
+                if (webView.IsDisposed)
+                    return (false, env, 0, exitTcs);
+
+                var initTask = webView.EnsureCoreWebView2Async(env);
                 if (await System.Threading.Tasks.Task.WhenAny(initTask, System.Threading.Tasks.Task.Delay(15000)) == initTask)
                 {
                     await initTask; // 传播可能的异常
-                    ShellLog($"WebView2 初始化完成：{sw.ElapsedMilliseconds}ms");
-                    return true;
+                    uint pid = webView.CoreWebView2?.BrowserProcessId ?? 0;
+                    ShellLog($"WebView2 初始化完成：{sw.ElapsedMilliseconds}ms (BrowserPID={pid})");
+                    return (true, env, pid, exitTcs);
                 }
                 webViewError = "WebView2 EnsureCoreWebView2Async 超时 (15s)";
             }
@@ -339,11 +740,16 @@ public partial class Form1 : Form
         }
         catch (Exception ex)
         {
+            if (webView.IsDisposed || _isWindowHidden || _isExiting)
+            {
+                ShellLog($"WebView2 初始化因窗口关闭而取消 ({sw.ElapsedMilliseconds}ms)");
+                return (false, env, 0, exitTcs);
+            }
             webViewError = $"{ex.GetType().Name}: {ex.Message}";
         }
 
         AppLog("Shell", $"WebView2 init failed ({sw.ElapsedMilliseconds}ms): {webViewError}");
-        return false;
+        return (false, env, 0, exitTcs);
     }
 
     /// <summary>轮询后端根路径，最多等待 seconds 秒，就绪返回 true。</summary>
@@ -456,12 +862,19 @@ a{{color:#58a6ff}}pre{{background:#161b22;border:1px solid #30363d;border-radius
         if (_closeToTray && e.CloseReason == CloseReason.UserClosing)
         {
             e.Cancel = true;
+            if (WindowState != FormWindowState.Minimized)
+                SaveWindowState();
+            _isWindowHidden = true;
             Hide();
-            _trayIcon.ShowBalloonTip(3000, "斗战者控制台", "程序仍在后台运行，双击托盘图标恢复窗口。", ToolTipIcon.Info);
+            ReleaseWebView2("关闭窗口至托盘");
+            _trayIcon.ShowBalloonTip(3000, "斗战者控制台", "程序仍在后台运行，已释放界面进程内存，双击托盘图标恢复窗口。", ToolTipIcon.Info);
         }
         else
         {
-            SaveWindowState();
+            _isExiting = true;
+            if (WindowState != FormWindowState.Minimized)
+                SaveWindowState();
+            ReleaseWebView2("退出应用", killIfStuck: false);
         }
     }
 
@@ -473,6 +886,10 @@ a{{color:#58a6ff}}pre{{background:#161b22;border:1px solid #30363d;border-radius
             if (!_isStartupMinimized)
                 _trayIcon.ShowBalloonTip(2000, "斗战者控制台", "已最小化到系统托盘。", ToolTipIcon.Info);
         }
+        else if (Visible)
+        {
+            _restoreMaximizedOnShow = WindowState == FormWindowState.Maximized;
+        }
     }
 
     private void Form1_Shown(object? sender, EventArgs e)
@@ -480,6 +897,7 @@ a{{color:#58a6ff}}pre{{background:#161b22;border:1px solid #30363d;border-radius
         if (!_isStartupMinimized) return;
 
         // Shown 是窗口首次进入可见状态的最后兜底，避免异步初始化期间露出主窗口。
+        _isWindowHidden = true;
         WindowState = FormWindowState.Minimized;
         Hide();
         ShellLog("启动时已隐藏到托盘");
@@ -487,19 +905,31 @@ a{{color:#58a6ff}}pre{{background:#161b22;border:1px solid #30363d;border-radius
 
     private void ShowWindow()
     {
+        if (_isExiting || IsDisposed) return;
+
         _isStartupMinimized = false;  // 清除开机标志，后续手动最小化正常显示气球通知
+        _isWindowHidden = false;
         ShowInTaskbar = true;
         Show();
-        WindowState = FormWindowState.Normal;
+        if (WindowState == FormWindowState.Minimized)
+        {
+            WindowState = _restoreMaximizedOnShow ? FormWindowState.Maximized : FormWindowState.Normal;
+            _restoreMaximizedOnShow = false;
+        }
         BringToFront();
         Activate();
+
+        // 若 WebView2 在关闭窗口时已释放（或最小化启动尚未创建），按需重新创建
+        _ = EnsureWebViewMountedAsync(navigateAfterInit: true);
     }
 
     private void ExitApp()
     {
+        _isExiting = true;
         _closeToTray = false;
         _healthTimer?.Stop();
         _healthTimer?.Dispose();
+        ReleaseWebView2("托盘退出", killIfStuck: false);
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
 
@@ -567,8 +997,7 @@ a{{color:#58a6ff}}pre{{background:#161b22;border:1px solid #30363d;border-radius
         bool alive = false;
         try
         {
-            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
-            var resp = await http.GetAsync("http://127.0.0.1:3100/api/health");
+            var resp = await _healthHttp.GetAsync("http://127.0.0.1:3100/api/health");
             alive = resp.IsSuccessStatusCode;
         }
         catch { }
@@ -581,8 +1010,15 @@ a{{color:#58a6ff}}pre{{background:#161b22;border:1px solid #30363d;border-radius
             {
                 _backendWasDown = false;
                 _initialApiFailed = false;
-                ShellLog("后端已恢复，加载应用界面");
-                try { _webView.Source = new Uri(AppUri); } catch { }
+                if (_webView is { IsDisposed: false, CoreWebView2: not null })
+                {
+                    ShellLog("后端已恢复，加载应用界面");
+                    try { _webView.Source = new Uri(AppUri); } catch { }
+                }
+                else
+                {
+                    ShellLog("后端已恢复（主窗口已关闭，暂不加载界面）");
+                }
             }
         }
         else
@@ -609,8 +1045,15 @@ a{{color:#58a6ff}}pre{{background:#161b22;border:1px solid #30363d;border-radius
                         var resp = await http.GetAsync("http://127.0.0.1:3100/");
                         if (resp.IsSuccessStatusCode)
                         {
-                            ShellLog($"后端重启成功 ({i + 1}s)，加载应用界面");
-                            try { _webView.Source = new Uri(AppUri); } catch { }
+                            if (_webView is { IsDisposed: false, CoreWebView2: not null })
+                            {
+                                ShellLog($"后端重启成功 ({i + 1}s)，加载应用界面");
+                                try { _webView.Source = new Uri(AppUri); } catch { }
+                            }
+                            else
+                            {
+                                ShellLog($"后端重启成功 ({i + 1}s)（主窗口已关闭，暂不加载界面）");
+                            }
                             _backendWasDown = false;
                             _initialApiFailed = false;
                             recovered = true;
@@ -856,8 +1299,13 @@ a{{color:#58a6ff}}pre{{background:#161b22;border:1px solid #30363d;border-radius
                 }
             }
 
-            if (max && !_isStartupMinimized)
-                WindowState = FormWindowState.Maximized;
+            if (max)
+            {
+                if (_isStartupMinimized)
+                    _restoreMaximizedOnShow = true;
+                else
+                    WindowState = FormWindowState.Maximized;
+            }
         }
         catch { }
     }
@@ -889,6 +1337,11 @@ a{{color:#58a6ff}}pre{{background:#161b22;border:1px solid #30363d;border-radius
 
     protected override void WndProc(ref Message m)
     {
+        if (Program.WM_SHOW_MAIN_WINDOW != 0 && m.Msg == (int)Program.WM_SHOW_MAIN_WINDOW)
+        {
+            BeginInvoke(ShowWindow);
+            return;
+        }
         if (m.Msg == WM_HOTKEY)
         {
             int winId = m.WParam.ToInt32();
@@ -962,9 +1415,11 @@ a{{color:#58a6ff}}pre{{background:#161b22;border:1px solid #30363d;border-radius
             _hotkeyWatcher?.Dispose();
             _notifyDebounceTimer?.Dispose();
             _notifyWatcher?.Dispose();
+            _isExiting = true;
             _trayIcon?.Dispose();
             _trayMenu?.Dispose();
-            _webView?.Dispose();
+            ReleaseWebView2("窗体释放", killIfStuck: false);
+            RemoveWebViewErrorLabel();
         }
         base.Dispose(disposing);
     }

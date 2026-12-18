@@ -39,6 +39,11 @@ static class Program
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint RegisterWindowMessage(string lpString);
+
+    internal static readonly uint WM_SHOW_MAIN_WINDOW = RegisterWindowMessage("Douzhanzhe.Shell.ShowMainWindow");
+
     private const int SW_SHOW = 5;
     private const int SW_RESTORE = 9;
     private const int SW_SHOWNOACTIVATE = 4;
@@ -194,6 +199,10 @@ static class Program
 
         try
         {
+            // 先通知已有实例走 ShowWindow() 路径（支持跨 UIPI，并触发按需重建 WebView2）
+            if (WM_SHOW_MAIN_WINDOW != 0)
+                PostMessage(hWnd, WM_SHOW_MAIN_WINDOW, IntPtr.Zero, IntPtr.Zero);
+
             // 如果窗口不可见（隐藏到托盘），先显示
             if (!IsWindowVisible(hWnd))
                 ShowWindow(hWnd, SW_SHOW);

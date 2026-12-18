@@ -7,7 +7,10 @@
 //   通过 WebSocket 推送给前端。
 //   HealthWatchdog: 零值连续计数器 + 分级恢复 + Last Known Good 缓存。
 
+using System.Diagnostics;
 using System.Net.WebSockets;
+using System.Runtime;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using Douzhanzhe.HAL;
@@ -23,6 +26,13 @@ public class TelemetryBackgroundService : BackgroundService
     // WebSocket 客户端列表
     private static readonly List<WebSocket> _clients = new();
     private static readonly object _clientLock = new();
+    private static readonly SemaphoreSlim _wakeSignal = new(0, 1);
+    private static CancellationTokenSource? _idleTrimCts;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
 
     private static readonly JsonSerializerOptions _jsonOpt = new()
     {
@@ -89,13 +99,69 @@ public class TelemetryBackgroundService : BackgroundService
     /// <summary>添加 WebSocket 客户端到推送列表</summary>
     public static void AddClient(WebSocket ws)
     {
-        lock (_clientLock) _clients.Add(ws);
+        bool shouldWake;
+        lock (_clientLock)
+        {
+            _clients.Add(ws);
+            shouldWake = _clients.Count == 1;
+            _idleTrimCts?.Cancel();
+            _idleTrimCts?.Dispose();
+            _idleTrimCts = null;
+        }
+        if (shouldWake)
+        {
+            try { if (_wakeSignal.CurrentCount == 0) _wakeSignal.Release(); }
+            catch (SemaphoreFullException) { }
+        }
     }
 
     /// <summary>移除 WebSocket 客户端</summary>
     public static void RemoveClient(WebSocket ws)
     {
-        lock (_clientLock) _clients.Remove(ws);
+        bool becameEmpty;
+        CancellationTokenSource? trimCts = null;
+        lock (_clientLock)
+        {
+            _clients.Remove(ws);
+            becameEmpty = _clients.Count == 0;
+            if (becameEmpty)
+            {
+                _idleTrimCts?.Cancel();
+                _idleTrimCts?.Dispose();
+                trimCts = new CancellationTokenSource();
+                _idleTrimCts = trimCts;
+            }
+        }
+        if (becameEmpty && trimCts != null)
+            ScheduleIdleMemoryTrim(trimCts.Token, delayMs: 2500, reason: "前端已断开连接");
+    }
+
+    private static void ScheduleIdleMemoryTrim(CancellationToken ct, int delayMs, string reason)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(delayMs, ct).ConfigureAwait(false);
+                lock (_clientLock)
+                {
+                    if (_clients.Count > 0) return;
+                }
+                GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                GC.WaitForPendingFinalizers();
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                SetProcessWorkingSetSize(GetCurrentProcess(), new IntPtr(-1), new IntPtr(-1));
+
+                using var proc = Process.GetCurrentProcess();
+                proc.Refresh();
+                var wsMb = Math.Round(proc.WorkingSet64 / 1048576.0, 1);
+                var privMb = Math.Round(proc.PrivateMemorySize64 / 1048576.0, 1);
+                AppLog.Write("Telemetry", $"无前端连接已挂起轮询并回收内存（{reason}，WorkingSet={wsMb}MB，Private={privMb}MB）");
+            }
+            catch (OperationCanceledException) { }
+            catch { }
+        }, CancellationToken.None);
     }
 
     /// <summary>单个客户端的推送超时（毫秒）。超过即判定为僵死连接。</summary>
@@ -137,11 +203,21 @@ public class TelemetryBackgroundService : BackgroundService
         // 冷启动预热：等待驱动和 EC 寄存器稳定（开机自启时 inpoutx64 可能刚加载完成）
         await Task.Delay(2000, ct);
 
+        // 若启动后一直没有前端接入（如最小化启动），延迟回收一次启动期分配的临时内存
+        ScheduleIdleMemoryTrim(ct, delayMs: 10_000, reason: "启动后无前端连接");
+
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                await Task.Delay(250, ct);
+                bool hasClients;
+                lock (_clientLock) hasClients = _clients.Count > 0;
+                if (!hasClients)
+                {
+                    // 窗口关闭至托盘（0 个前端连接）时完全挂起轮询，避免 4Hz WMI/JSON 空转占内存与 CPU
+                    await _wakeSignal.WaitAsync(ct);
+                    continue;
+                }
 
                 // ── 读取遥测 ──
                 // 首帧逐项计时：定位"首帧延迟 30s+"到底卡在哪一项（仅第一帧开销）
@@ -272,13 +348,27 @@ public class TelemetryBackgroundService : BackgroundService
                 // 清理断线/僵死客户端
                 if (deadClients.Count > 0)
                 {
+                    bool becameEmpty;
+                    CancellationTokenSource? trimCts = null;
                     lock (_clientLock)
                     {
                         foreach (var dead in deadClients)
                             _clients.Remove(dead);
+                        becameEmpty = _clients.Count == 0;
+                        if (becameEmpty)
+                        {
+                            _idleTrimCts?.Cancel();
+                            _idleTrimCts?.Dispose();
+                            trimCts = new CancellationTokenSource();
+                            _idleTrimCts = trimCts;
+                        }
                     }
                     _log.LogWarning("[Telemetry] 清理僵死 WebSocket 客户端 {Count} 个", deadClients.Count);
+                    if (becameEmpty && trimCts != null)
+                        ScheduleIdleMemoryTrim(trimCts.Token, delayMs: 2500, reason: "清理断线前端后无活跃连接");
                 }
+
+                await Task.Delay(250, ct);
             }
             catch (OperationCanceledException)
             {
